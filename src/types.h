@@ -36,6 +36,32 @@ public:
     // audio written; the rest must be filled with silence. 0 = finished.
     virtual u16 fill(u8 __far *dst, u16 bytes) = 0;
 
+    // Like fill(), into a ring buffer: 'bytes' bytes from offset 'pos' on,
+    // continuing at the start of the ring after its end.
+    virtual u16 fillRing(u8 __far *ring, u16 size, u16 pos, u16 bytes)
+    {
+        u16 first = size - pos;
+        if (bytes <= first) return fill(ring + pos, bytes);
+        u16 got = fill(ring + pos, first);
+        if (got < first) return got;
+        return got + fill(ring, bytes - first);
+    }
+
+    // Memory the source offers as the DMA ring (it can then write to it
+    // without copying), or 0. 'size' gets its length.
+    virtual u8 __far *ringArea(u16 &size) { size = 0; return 0; }
+
+    // Work leveling, for callers that refill a little at a time (a game,
+    // once per frame): until the next call, fill() may return early, without
+    // having finished, once it has written at least 'minFrames' frames and
+    // done about as much work as mixing 'frames' frames plus the average
+    // other work of a call (replay ticks and so on). frames = NO_LIMIT
+    // switches this off. stoppedEarly() tells such an early return from the
+    // end of the sound.
+    enum { NO_LIMIT = 0xFFFF };
+    virtual void limitWork(u16 minFrames, u16 frames) { (void)minFrames; (void)frames; }
+    virtual bool stoppedEarly() const { return false; }
+
     // Short progress text for the status line, e.g. "Pos 03/20 Row 12".
     virtual void status(char *buf) { buf[0] = 0; }
 

@@ -1,5 +1,5 @@
-// Sound Blaster output: DSP, 8237 DMA, IRQ handler and the double-buffered
-// streaming player.
+// Sound Blaster output: DSP, 8237 DMA, IRQ handler and the streaming player
+// (auto-init DMA ring buffer, refilled up to the DMA controller's position).
 //
 // Must be compiled without stack checking (-s): the interrupt handler runs
 // on whatever stack was active when the IRQ fired.
@@ -13,8 +13,7 @@
 
 #include "sb.h"
 
-static const u16 HALF_SIZE = 16384;          // bytes per half buffer
-static const u16 DMA_SIZE  = HALF_SIZE * 2;  // whole DMA ring buffer
+static const u16 MAX_RING = 32768;           // largest DMA ring buffer
 
 // BIOS timer tick counter (18.2 Hz)
 static volatile u32 __far *const biosTicks = (volatile u32 __far *)MK_FP(0x40, 0x6C);
@@ -58,6 +57,27 @@ static void dmaProgram(u8 ch, u32 phys, u16 len, bool autoInit)
         outp(0xC2 + c * 4, (u8)(cnt >> 8));
         outp(0xD4, c);
     }
+}
+
+// Current count register of a DMA channel (transfers left - 1). The two
+// bytes are read separately while the count runs, so read twice and accept
+// a consistent pair.
+static u16 dmaCount(u8 ch)
+{
+    u16 port = ch < 4 ? (ch << 1) + 1 : 0xC2 + (ch - 4) * 4;
+    u16 ff   = ch < 4 ? 0x0C : 0xD8;
+    u16 a = 0, b = 0;
+    for (int tries = 0; tries < 8; tries++) {
+        _disable();
+        outp(ff, 0);                     // clear flip-flop: low byte first
+        a  = (u16)inp(port);
+        a |= (u16)inp(port) << 8;
+        b  = (u16)inp(port);
+        b |= (u16)inp(port) << 8;
+        _enable();
+        if ((u16)(a - b) < 32) break;    // counts down: a little or no change
+    }
+    return b;
 }
 
 static void dmaMask(u8 ch)
@@ -106,6 +126,40 @@ static void __interrupt __far sbIsr()
 // ---------------------------------------------------------------------------
 // Sound Blaster DSP
 // ---------------------------------------------------------------------------
+
+int cpuType()
+{
+    // FLAGS bits 12-15: always set on an 8086, always clear in real mode on
+    // a 286, changeable on a 386.
+    int r;
+    _asm {
+        pushf                   ; keep the original flags
+        pushf
+        pop  ax
+        and  ax, 0FFFh          ; try to clear bits 12-15
+        push ax
+        popf
+        pushf
+        pop  ax
+        mov  bx, 0
+        and  ax, 0F000h
+        cmp  ax, 0F000h
+        je   done               ; still set: 8086
+        or   ax, 0F000h         ; try to set bits 12-15
+        push ax
+        popf
+        pushf
+        pop  ax
+        mov  bx, 2
+        test ax, 0F000h
+        jz   done               ; still clear: 286
+        mov  bx, 3
+    done:
+        popf
+        mov  r, bx
+    }
+    return r;
+}
 
 SoundBlaster::SoundBlaster()
     : base(0x220), irq(7), dma8(1), dma16(0), verMajor(0), verMinor(0) {}
@@ -207,21 +261,22 @@ u32 SoundBlaster::actualRate(u32 rate, u8 channels) const
     return (1000000UL / div + channels / 2) / channels;
 }
 
-u32 SoundBlaster::chooseFormat(const OutFormat &want, OutFormat &out) const
+u32 SoundBlaster::chooseFormat(const OutFormat &want, OutFormat &out, const char **note) const
 {
+    *note = 0;
     out.rate = want.rate;
     if (isSB16()) {
         out.channels = want.channels;
         out.bits     = (want.bits == 16 && dma16) ? 16 : 8;
         if (want.bits == 16 && !dma16)
-            printf("Note: no 16-bit DMA channel (H) in BLASTER, playing as 8 bit.\n");
+            *note = "no 16-bit DMA channel (H) in BLASTER, playing as 8 bit";
         return 44100UL;
     }
     out.bits     = 8;
     out.channels = 1;
     if (want.channels == 2 && hasStereo()) {
         if (want.rate <= 22050) out.channels = 2;
-        else printf("Note: SB Pro stereo is limited to 22 kHz, playing as mono.\n");
+        else *note = "SB Pro stereo is limited to 22 kHz, playing as mono";
     }
     if (!hasHighSpeed()) return 22222UL;
     return out.channels == 2 ? 22050UL : 44100UL;
@@ -234,7 +289,9 @@ u32 SoundBlaster::chooseFormat(const OutFormat &want, OutFormat &out) const
 Player::Player(SoundBlaster &card, AudioSource &src)
     : sb(card), source(src), dmaMem(0), dmaBuf(0), dmaPhys(0), dmaCh(1),
       highSpeed(false), running(false), isrInstalled(false), mixerSaved(false),
-      mixer0E(0), picWasMasked(0), fillTicks(0)
+      mixer0E(0), picWasMasked(0), fillTicks(0), ringBytes(0), writePos(0),
+      lastIrq(0), halves(0), startTicks(0), srcEnded(false), drainLeft(0),
+      leveling(false), usualFrames(0), levPos(0), err(0), fmtNote(0)
 {
     dropouts = 0;
     fmt.rate = 0; fmt.bits = 8; fmt.channels = 1;
@@ -242,19 +299,50 @@ Player::Player(SoundBlaster &card, AudioSource &src)
 
 Player::~Player() { shutdown(); }
 
-const char *Player::setup()
+const char *Player::setup(u16 bufferMs)
 {
     OutFormat want = source.wanted();
-    u32 maxRate = sb.chooseFormat(want, fmt);
+    const char *note;
+    u32 maxRate = sb.chooseFormat(want, fmt, &note);
+    fmtNote = note;
     fmt.rate = sb.actualRate(source.pickRate(maxRate), fmt.channels);
-    const char *err = source.begin(fmt);
-    if (err) return err;
+    const char *e = source.begin(fmt);
+    if (e) return e;
     dmaCh = fmt.bits == 16 ? sb.dma16 : sb.dma8;
+
+    // ring size: whole frames, two equal halves (one DSP block each)
+    u16 unit  = outFrameBytes() * 2;
+    if (bufferMs > 1000) bufferMs = 1000;
+    u32 bytes = fmt.rate * outFrameBytes() * bufferMs / 1000;
+    if (bytes > MAX_RING) bytes = MAX_RING;
+    if (bytes < 256) bytes = 256;
+    ringBytes = (u16)(bytes - bytes % unit);
+    const u16 DMA_SIZE = ringBytes;
+
+    // ---- the source's own memory, if the ring fits without crossing a page
+    u16 areaSize;
+    u8 __far *area = source.ringArea(areaSize);
+    if (area && areaSize >= DMA_SIZE) {
+        u32 a = ((u32)FP_SEG(area) << 4) + FP_OFF(area);
+        u16 off = 0xFFFF;
+        if ((a & 0xFFFFUL) + DMA_SIZE <= 0x10000UL) off = 0;
+        else {
+            u16 skip = (u16)(0x10000UL - (a & 0xFFFFUL));   // start at the page
+            if ((u32)skip + DMA_SIZE <= areaSize) off = skip;
+        }
+        if (off != 0xFFFF) {
+            dmaMem  = 0;
+            dmaPhys = a + off;
+            dmaBuf  = area + off;
+            _fmemset(dmaBuf, silence(), DMA_SIZE);
+            return 0;
+        }
+    }
 
     // ---- allocate a DMA buffer that does not cross a 64K page -------------
     // If the first block straddles a page boundary, the next block (which
     // DOS places right after it) cannot; then the first one is released.
-    const u16 paras = DMA_SIZE >> 4;
+    const u16 paras = (DMA_SIZE + 15) >> 4;
     unsigned first;
     if (_dos_allocmem(paras, &first) != 0)
         return "not enough conventional memory for DMA buffer";
@@ -278,13 +366,44 @@ const char *Player::setup()
     return 0;
 }
 
-u16 Player::fill(u8 __far *dst)
+// Silence 'n' bytes of the ring from offset 'pos' on (wrapping at its end).
+void Player::silenceRing(u16 pos, u16 n)
 {
-    u32 t0 = *biosTicks;
-    u16 n = source.fill(dst, HALF_SIZE);
-    fillTicks += *biosTicks - t0;
-    if (n < HALF_SIZE) _fmemset(dst + n, silence(), HALF_SIZE - n);
+    if (pos >= ringBytes) pos -= ringBytes;
+    u16 first = ringBytes - pos;
+    if (first > n) first = n;
+    _fmemset(dmaBuf + pos, silence(), first);
+    if (first < n) _fmemset(dmaBuf, silence(), n - first);
+}
+
+// Write 'n' bytes of sound (or silence after the end) to the ring, from
+// offset 'pos' on, wrapping at the end. Returns the bytes written: fewer
+// than n only if the source stopped at its work limit.
+u16 Player::writeRing(u16 pos, u16 n)
+{
+    if (!srcEnded) {
+        u32 t0 = *biosTicks;
+        u16 got = source.fillRing(dmaBuf, ringBytes, pos, n);
+        fillTicks += *biosTicks - t0;
+        if (got < n && source.stoppedEarly()) return got;
+        if (got < n) {
+            silenceRing(pos + got, n - got);
+            srcEnded  = true;
+            drainLeft = ringBytes;      // the last sound is at most a ring ahead
+        }
+    } else {
+        silenceRing(pos, n);
+        drainLeft -= n < drainLeft ? n : drainLeft;
+    }
     return n;
+}
+
+// Offset in the ring of the next byte the DMA controller will read.
+u16 Player::dmaPos() const
+{
+    u16 left = dmaCount(dmaCh) + 1;          // transfers left in this pass
+    if (dmaCh >= 4) left <<= 1;               // 16-bit DMA counts words
+    return left >= ringBytes ? 0 : ringBytes - left;
 }
 
 void Player::installIsr()
@@ -346,7 +465,24 @@ void Player::stereoSync()
 
 void Player::start()
 {
+    const u16 HALF_SIZE = ringBytes / 2;
+    const u16 DMA_SIZE  = ringBytes;
     u16 frames = HALF_SIZE / outFrameBytes();
+
+    srcEnded = false;
+    drainLeft = 0;
+    // Leveling starts from one 70 Hz frame per call (VGA modes 13h and 3)
+    // and then follows what is really played between two calls.
+    usualFrames = (u16)(fmt.rate / 70);
+    levPos = 0;                                 // the DMA starts at 0
+    writeRing(0, ringBytes);                    // prefill everything
+    writePos = 0;
+    fillTicks = 0;                              // only count time while playing
+    dropouts = 0;
+    lastIrq = 0;
+    halves = 0;
+    installIsr();
+    startTicks = *biosTicks;
 
     if (sb.isSB16()) {
         dmaProgram(dmaCh, dmaPhys, DMA_SIZE, true);
@@ -427,23 +563,57 @@ void Player::shutdown()
     if (dmaMem) { _dos_freemem(dmaMem); dmaMem = 0; dmaBuf = 0; }
 }
 
+bool Player::update(u16 minBytes)
+{
+    if (!running) return false;
+
+    u16 cnt = g_irqCount;
+    if (cnt == 0 && *biosTicks - startTicks > 3 * 18) {
+        err = "no interrupt from the sound card - check IRQ/DMA in BLASTER";
+        return false;
+    }
+    u16 done = cnt - lastIrq;                   // half-buffers since last call
+    if (done >= 3) dropouts++;                  // played more than the ring
+    halves += done;
+    lastIrq = cnt;
+
+    u16 pos  = dmaPos();
+    u16 free = pos >= writePos ? pos - writePos : ringBytes - writePos + pos;
+    free -= free % outFrameBytes();
+    if (free == 0 || free < minBytes) return !(srcEnded && drainLeft == 0);
+
+    if (leveling && !srcEnded) {
+        // Mix about the usual amount per call: what the card played between
+        // two calls, smoothed. It rises slowly, so a single late frame (two
+        // frames played) does not make the next call twice as long, which
+        // would make that frame late as well, and so on. Anything missing is
+        // made up with 1/16 extra per call, from the buffer, as long as at
+        // least a quarter of the ring stays filled; below that the ring must
+        // be filled up to a quarter.
+        u16 fb = outFrameBytes();
+        u16 played = (pos >= levPos ? pos - levPos : ringBytes - levPos + pos) / fb;
+        levPos = pos;
+        if (played < usualFrames) usualFrames -= (usualFrames - played) / 4;
+        else usualFrames += (played - usualFrames + 15) / 16;
+        u16 lead = ringBytes - free;
+        u16 safe = ringBytes / 4;
+        u16 minFrames = lead < safe ? (safe - lead) / fb : 0;
+        source.limitWork(minFrames, usualFrames + usualFrames / 16 + 4);
+    }
+    writePos += writeRing(writePos, free);      // less at the work limit
+    if (writePos >= ringBytes) writePos -= ringBytes;
+    if (leveling) source.limitWork(0, AudioSource::NO_LIMIT);
+    return !(srcEnded && drainLeft == 0);
+}
+
 const char *Player::play()
 {
-    u8 __far *half[2] = { dmaBuf, dmaBuf + HALF_SIZE };
-    bool hasData[2];
-    hasData[0] = fill(half[0]) != 0;
-    hasData[1] = fill(half[1]) != 0;
-    fillTicks  = 0;                 // only count time spent while playing
-
-    installIsr();
     start();
 
-    u32 total      = source.seconds();
-    u32 halfFrames = HALF_SIZE / outFrameBytes();
-    u16 handled    = 0;
-    u32 t0         = *biosTicks;
-    u32 lastShown  = 0xFFFFFFFFUL;
-    u16 underruns  = 0;
+    u32 total     = source.seconds();
+    u32 halfFrames = ringBytes / 2 / outFrameBytes();
+    u32 t0        = *biosTicks;
+    u32 lastShown = 0xFFFFFFFFUL;
     char info[48];
     char line[96];
 
@@ -456,18 +626,12 @@ const char *Player::play()
             else if (c == 27 || c == 'q' || c == 'Q') break;
         }
 
-        u16 cnt = g_irqCount;
-        if (cnt == 0 && *biosTicks - t0 > 3 * 18)
-            return "no interrupt from the sound card - check IRQ/DMA in BLASTER";
-
-        if ((u16)(cnt - handled) >= 2) underruns++;   // a half played twice
-        while (handled != cnt) {
-            u16 h = handled & 1;
-            handled++;
-            // half 'h' has just finished playing - refill it
-            hasData[h] = fill(half[h]) != 0;
+        // refill in pieces of at least a quarter ring (the mixers are more
+        // efficient with longer pieces)
+        if (!update(ringBytes / 4)) {
+            if (err) return err;
+            break;                              // everything played
         }
-        if (!hasData[0] && !hasData[1]) break;      // everything played
 
         // status line, refreshed once a second and written with a single
         // DOS call (console output is slow on an XT)
@@ -475,7 +639,7 @@ const char *Player::play()
         u32 elapsed = now - t0;
         if (elapsed / 18 != lastShown) {
             lastShown = elapsed / 18;
-            u32 played = (u32)handled * halfFrames / fmt.rate;
+            u32 played = halves * halfFrames / fmt.rate;
             if (total && played > total) played = total;
             char *p = line;
             p += sprintf(p, "\r  %02lu:%02lu", played / 60, played % 60);
@@ -488,8 +652,7 @@ const char *Player::play()
         }
     }
     printf("\n");
-    if (underruns)
-        printf("Warning: the computer could not keep up (%u dropouts).\n", underruns);
-    dropouts = underruns;
+    if (dropouts)
+        printf("Warning: the computer could not keep up (%u dropouts).\n", dropouts);
     return 0;
 }

@@ -16,44 +16,104 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <dos.h>
 #include <i86.h>
 
 #include "mod.h"
 
 // ---------------------------------------------------------------------------
-// Tables and mixer buffers (kept in DGROUP so the asm loop can use DS)
+// Tables and mixer buffers (in a segment of their own, see MixSeg)
 // ---------------------------------------------------------------------------
 
 static const u16 MIXMAX = 1024;            // max frames mixed in one chunk
 
-static s8  voltab[65 * 256];               // [volume][sample byte]
+// Work leveling. Costs in units of mixing one output frame, measured on the
+// fast mixer at 22 kHz (ticks, chunks and mixing all scale with the channel
+// count). A call may spend the average of the recent calls' other work
+// (ticks, chunks) on top of its frames: so a call with a new row (notes
+// starting) mixes fewer frames, and is not longer than the others.
+static const u16 ROW_UNITS   = 85;     // a tick that starts a row
+static const u16 TICK_UNITS  = 30;     // another tick
+static const u16 CHUNK_UNITS = 65;     // a mixing chunk (mixFast call)
 
-static s8  voltabB[65 * 256];              // fast mixer: same + 80h bias
-static u8  fastBuf[2 * MIXMAX];            // fast mixer output
+static const u16 AREA = 12288;
+static const u16 AREA_OFS = 33280;         // offset of MixSeg::area
 
-// Fast mixer interface, see mixfast.asm. All offsets are in DGROUP.
-struct MixVoice {
-    u16 seg, off, frac;     // sample position (off and frac are updated)
-    u16 stepF, stepI;       // 16.16 step per output sample
-    u16 row;                // volume table row: table + volume * 256
+// Fast mixer interface, see mixfast.asm. All offsets are in the mixer segment.
+// Per-channel state of the fast mixer. Positions are segment:offset with
+// offset < 16; only mixFast moves them, the replayer sets them on a new note.
+struct FastVoice {
+    u16 seg, off, frac;     // sample position
+    u16 stepF, stepI;
+    u16 row;                // unbiased volume table row
+    u16 endSeg, endOff;     // loop end, or sample end
+    u16 loopSeg, loopOff;   // loop start
+    u16 loopLenLo, loopLenHi;   // 0 = no loop
+    u8  active;             // playing
+    u8  side;               // 0 = left, 1 = right
+    u8  vol;                // 0 = silent (only advanced)
+    u8  approx;             // need is only a lower bound
+    u16 need;               // frames until the end, 0 = compute again
 };
-struct MixJob {
-    u16 stride;             // 1 = mono, 2 = stereo
-    u16 store;              // 1 = first pass of a side (store), 0 = add
+struct FastJob {
     u16 count;              // output frames
+    u16 stride;             // 1 = mono, 2 = stereo
+    u16 numCh;
     u16 dst;                // offset of the first output byte
-    MixVoice a, b;
-    u16 side;               // stereo: 0 = left, 1 = right
+    u16 bias;               // voltabB - voltab
+    u16 ringStart;          // output ring: wraps from ringEnd to ringStart
+    u16 ringEnd;
 };
+// The mixer segment: everything the mixers touch per sample, allocated from
+// DOS when the first MOD is opened, so that it does not fill up the game's
+// DGROUP. The fast mixer runs with SS (and its own stack) in this segment,
+// the quality mixer with DS. Interrupts during mixing use that stack too.
+struct MixSeg {
+    s8        voltab[65 * 256];     // [volume][sample byte] (offset 0)
+    s8        voltabB[65 * 256];    // fast mixer: same + 80h bias
+    u8        area[AREA];           // the quality mixer's buffers, or with
+                                    // the fast mixer the DMA ring itself (it
+                                    // then mixes straight into it) or else
+                                    // its output buffer
+    FastVoice voice[MOD_MAX_CH];    // fast mixer: channels
+    FastJob   job;                  //   what to mix
+    u16       asmVars[32];          //   its own variables
+    u8        stack[2048];          //   its stack, up to the end
+};
+// mixfast.asm and the inline asm below use these offsets as numbers
+#define CHECK(name, cond) typedef char name[(cond) ? 1 : -1]
+CHECK(checkVoiceSize, sizeof(FastVoice) == 30);     // F_... in mixfast.asm
+CHECK(checkJobSize,   sizeof(FastJob) == 14);       // FJ_...
+CHECK(checkVoltab,    offsetof(MixSeg, voltab) == 0);
+CHECK(checkArea,      offsetof(MixSeg, area) == AREA_OFS);
+CHECK(checkVoice,     offsetof(MixSeg, voice) == 45568);    // MS_VOICE
+CHECK(checkJob,       offsetof(MixSeg, job) == 45808);      // MS_JOB
+CHECK(checkVars,      offsetof(MixSeg, asmVars) == 45822);  // MS_VARS
+CHECK(checkEnd,       sizeof(MixSeg) == 47934);             // MS_STKTOP
+
+static MixSeg __far *ms = 0;
+#define voltab    (ms->voltab)
+#define voltabB   (ms->voltabB)
+#define area      (ms->area)
+#define mixBuf    ((s16 *)area)                 // [2 * MIXMAX], left then right
+#define clip8     (area + 4096)                 // [2048] mix sum + 1024 -> 8-bit
+#define clip16    ((s16 *)(area + 6144))        // [2048] mix sum + 1024 -> 16-bit
+#define fastBuf   (area)                        // [2 * MIXMAX] fast mixer output
+#define fastVoice (ms->voice)
+#define fastJob   (ms->job)
+
 extern "C" {
-MixJob mixJob;
-void __cdecl mixPair();     // mix voices a and b
-void __cdecl mixOne();      // mix voice a
+u16 mixSeg = 0;             // segment of *ms, for mixfast.asm
+void __cdecl mixFast();     // mix a chunk of all channels
 }
-static s16 mixBuf[2 * MIXMAX];             // left half, then right half
-static u8  clip8[2048];                    // mix sum + 1024 -> 8-bit unsigned
-static s16 clip16[2048];                   // mix sum + 1024 -> 16-bit signed
+
+// Sample segment + 32-bit offset -> normalised segment:offset.
+static void farPos(u16 base, u32 pos, u16 &seg, u16 &off)
+{
+    seg = base + ((u16)(pos >> 16) << 12) + ((u16)pos >> 4);
+    off = (u16)pos & 15;
+}
 
 // parameters for the asm loops
 static u16 m_count4, m_rem, m_seg, m_off, m_frac, m_stepF, m_stepI, m_vol, m_dst;
@@ -63,7 +123,7 @@ static u16 c_count, c_dstSeg, c_dstOff;
 // by the finetune nibble (0..7 = +0..+7, 8..15 = -8..-1). Copied from the
 // ProTracker replay routine; it can't be derived by halving the lowest
 // octave, because the original values were rounded differently.
-static const u16 periodTab[16][36] = {
+static const u16 __far periodTab[16][36] = {
     { // finetune +0
       856, 808, 762, 720, 678, 640, 604, 570, 538, 508, 480, 453,
       428, 404, 381, 360, 339, 320, 302, 285, 269, 254, 240, 226,
@@ -177,107 +237,110 @@ static u32 udiv32(u32 a, u16 b)
 // ---------------------------------------------------------------------------
 
 // Adds m_count4*4 + m_rem samples from m_seg:m_off, scaled by volume m_vol,
-// to the words at DGROUP:m_dst. Updates m_off and m_frac.
-// In the large model the compiler may leave DS pointing anywhere, but SS is
-// always DGROUP (outside of interrupt handlers), so DS is set from SS.
+// to the words at mixSeg:m_dst. Updates m_off and m_frac.
+// DS is the mixer segment (voltab at offset 0) while the loop runs; the
+// statics are in DGROUP, which in the large model is always SS (outside of
+// interrupt handlers), so they are reached with ss:.
 static void mixInner()
 {
     _asm {
         push ds
-        push ss
-        pop  ds
         push bp
-        mov  es, m_seg
-        mov  si, m_off
-        mov  di, m_dst
-        mov  dx, m_frac
-        mov  cx, m_stepF
-        mov  bh, byte ptr m_vol
-        mov  bp, m_stepI
-        cmp  m_count4, 0
+        mov  es, word ptr ss:m_seg
+        mov  si, word ptr ss:m_off
+        mov  di, word ptr ss:m_dst
+        mov  dx, word ptr ss:m_frac
+        mov  cx, word ptr ss:m_stepF
+        mov  bh, byte ptr ss:m_vol
+        mov  ax, word ptr ss:mixSeg
+        mov  ds, ax
+        mov  bp, word ptr ss:m_stepI
+        cmp  word ptr ss:m_count4, 0
         je   do_rem
     lp4:
         mov  bl, es:[si]
-        mov  al, voltab[bx]
+        mov  al, [bx]                   ; voltab
         cbw
         add  [di], ax
         add  dx, cx
         adc  si, bp
         mov  bl, es:[si]
-        mov  al, voltab[bx]
+        mov  al, [bx]                   ; voltab
         cbw
         add  [di+2], ax
         add  dx, cx
         adc  si, bp
         mov  bl, es:[si]
-        mov  al, voltab[bx]
+        mov  al, [bx]                   ; voltab
         cbw
         add  [di+4], ax
         add  dx, cx
         adc  si, bp
         mov  bl, es:[si]
-        mov  al, voltab[bx]
+        mov  al, [bx]                   ; voltab
         cbw
         add  [di+6], ax
         add  dx, cx
         adc  si, bp
         add  di, 8
-        dec  m_count4
+        dec  word ptr ss:m_count4
         jnz  lp4
     do_rem:
-        cmp  m_rem, 0
+        cmp  word ptr ss:m_rem, 0
         je   done
     lp1:
         mov  bl, es:[si]
-        mov  al, voltab[bx]
+        mov  al, [bx]                   ; voltab
         cbw
         add  [di], ax
         add  di, 2
         add  dx, cx
         adc  si, bp
-        dec  m_rem
+        dec  word ptr ss:m_rem
         jnz  lp1
     done:
         pop  bp
-        mov  m_off, si
-        mov  m_frac, dx
+        mov  word ptr ss:m_off, si
+        mov  word ptr ss:m_frac, dx
         pop  ds
     }
 }
 
 // Output conversion: c_count frames from mixBuf through the clip table to
 // c_dstSeg:c_dstOff. A mix sum is at most +-1024 (8 channels on one side).
+// DS is the mixer segment: mixBuf at 33280, clip8 at 33280 + 4096, clip16 at
+// 33280 + 6144 (area + the offsets of the macros above).
 static void convert8(bool stereo)
 {
     if (stereo) _asm {
         push ds
-        push ss
-        pop  ds
-        mov  es, c_dstSeg
-        mov  di, c_dstOff
-        mov  cx, c_count
-        mov  si, offset mixBuf
+        mov  es, word ptr ss:c_dstSeg
+        mov  di, word ptr ss:c_dstOff
+        mov  cx, word ptr ss:c_count
+        mov  ax, word ptr ss:mixSeg
+        mov  ds, ax
+        mov  si, 33280                     ; mixBuf
     st8:
         mov  bx, [si]
-        mov  al, clip8[bx+1024]
+        mov  al, [bx+33280+4096+1024]        ; clip8
         mov  bx, [si+2048]                 ; right half: MIXMAX * 2 bytes on
-        mov  ah, clip8[bx+1024]
+        mov  ah, [bx+33280+4096+1024]
         stosw
         add  si, 2
         loop st8
         pop  ds
     } else _asm {
         push ds
-        push ss
-        pop  ds
-        mov  es, c_dstSeg
-        mov  di, c_dstOff
-        mov  cx, c_count
-        mov  si, offset mixBuf
+        mov  es, word ptr ss:c_dstSeg
+        mov  di, word ptr ss:c_dstOff
+        mov  cx, word ptr ss:c_count
+        mov  ax, word ptr ss:mixSeg
+        mov  ds, ax
+        mov  si, 33280                     ; mixBuf
     mo8:
         lodsw
         mov  bx, ax
-        mov  al, clip8[bx+1024]
+        mov  al, [bx+33280+4096+1024]        ; clip8
         stosb
         loop mo8
         pop  ds
@@ -288,37 +351,37 @@ static void convert16(bool stereo)
 {
     if (stereo) _asm {
         push ds
-        push ss
-        pop  ds
-        mov  es, c_dstSeg
-        mov  di, c_dstOff
-        mov  cx, c_count
-        mov  si, offset mixBuf
+        mov  es, word ptr ss:c_dstSeg
+        mov  di, word ptr ss:c_dstOff
+        mov  cx, word ptr ss:c_count
+        mov  ax, word ptr ss:mixSeg
+        mov  ds, ax
+        mov  si, 33280                     ; mixBuf
     st16:
         mov  bx, [si]
         shl  bx, 1
-        mov  ax, clip16[bx+2048]
+        mov  ax, word ptr [bx+33280+6144+2048]   ; clip16
         stosw
         mov  bx, [si+2048]
         shl  bx, 1
-        mov  ax, clip16[bx+2048]
+        mov  ax, word ptr [bx+33280+6144+2048]
         stosw
         add  si, 2
         loop st16
         pop  ds
     } else _asm {
         push ds
-        push ss
-        pop  ds
-        mov  es, c_dstSeg
-        mov  di, c_dstOff
-        mov  cx, c_count
-        mov  si, offset mixBuf
+        mov  es, word ptr ss:c_dstSeg
+        mov  di, word ptr ss:c_dstOff
+        mov  cx, word ptr ss:c_count
+        mov  ax, word ptr ss:mixSeg
+        mov  ds, ax
+        mov  si, 33280                     ; mixBuf
     mo16:
         lodsw
         mov  bx, ax
         shl  bx, 1
-        mov  ax, clip16[bx+2048]
+        mov  ax, word ptr [bx+33280+6144+2048]   ; clip16
         stosw
         loop mo16
         pop  ds
@@ -392,7 +455,9 @@ static const u32 MIN_LOOP = 1024;
 
 ModSource::ModSource()
     : optRate(22050), optMono(false), optLoop(false), optFast(false), numCh(4), numSamples(31),
-      numPatterns(0), songLen(0), restartPos(0), ust(false), patSeg(0)
+      numPatterns(0), songLen(0), restartPos(0), ust(false), patSeg(0),
+      ringBuf(0), ringSize(0), ringDirect(false),
+      lvOn(false), lvStop(false), lvMin(0), lvLeft(0), lvOver(0), avgOver(0)
 {
     memset(samples, 0, sizeof(samples));
     memset(chan, 0, sizeof(chan));
@@ -403,9 +468,20 @@ ModSource::ModSource()
 
 ModSource::~ModSource()
 {
+    close();
+    if (mixSeg) _dos_freemem(mixSeg);
+    mixSeg = 0;
+    ms = 0;
+}
+
+void ModSource::close()
+{
     for (int i = 0; i < 31; i++)
         if (samples[i].seg) _dos_freemem(samples[i].seg);
     if (patSeg) _dos_freemem(patSeg);
+    memset(samples, 0, sizeof(samples));
+    patSeg = 0;
+    title[0] = 0;
 }
 
 void ModSource::setOptions(u32 rate, bool mono, bool loop, bool fast)
@@ -413,12 +489,35 @@ void ModSource::setOptions(u32 rate, bool mono, bool loop, bool fast)
     optRate = rate; optMono = mono; optLoop = loop; optFast = fast;
 }
 
+// True if the mixer segment's area at 'seg' would cross a 64K DMA page.
+static bool areaCrosses(unsigned seg)
+{
+    u32 a = ((u32)seg << 4) + AREA_OFS;
+    return (a & 0xFFFFUL) + AREA > 0x10000UL;
+}
+
 const char *ModSource::open(const char *name)
 {
+    close();
+    if (!mixSeg) {          // first: below the module's memory
+        // The area should not cross a 64K page, so that the fast mixer can
+        // use it as the DMA buffer. If it does, the next block (which DOS
+        // places right after this one) cannot, and the first is released.
+        const u16 paras = (sizeof(MixSeg) + 15) >> 4;
+        unsigned seg, seg2;
+        if (_dos_allocmem(paras, &seg) != 0)
+            return "not enough conventional memory for the mixer";
+        if (areaCrosses(seg) && _dos_allocmem(paras, &seg2) == 0) {
+            if (areaCrosses(seg2)) _dos_freemem(seg2);
+            else { _dos_freemem(seg); seg = seg2; }
+        }
+        mixSeg = (u16)seg;
+        ms = (MixSeg __far *)MK_FP(seg, 0);
+    }
     FILE *f = fopen(name, "rb");
     if (!f) return "cannot open file";
 
-    static u8 hdr[1084];
+    static u8 __far hdr[1084];             // not in DGROUP
     u16 hdrLen = (u16)fread(hdr, 1, sizeof(hdr), f);
     if (hdrLen < 600) { fclose(f); return "file too short for a MOD"; }
 
@@ -603,8 +702,8 @@ const char *ModSource::begin(const OutFormat &fmt)
     for (u16 i = 0; i < 65 * 256; i++)
         voltabB[i] = (s8)(voltab[i] ^ 0x80);
 
-    // clip tables for the quality mixer
-    for (int i = 0; i < 2048; i++) {
+    // clip tables for the quality mixer (the fast mixer uses their space)
+    if (!optFast) for (int i = 0; i < 2048; i++) {
         s32 sum = i - 1024L;
         s32 v8  = sum * 2 / perSide;            // one full channel = full scale
         if (v8 < -128) v8 = -128;
@@ -618,10 +717,18 @@ const char *ModSource::begin(const OutFormat &fmt)
 
     // song state
     memset(chan, 0, sizeof(chan));
+    memset(fastVoice, 0, sizeof(fastVoice));
     for (int c = 0; c < numCh; c++) {
         int k = c & 3;
         chan[c].right = (k == 1 || k == 2) ? 1 : 0;
+        fastVoice[c].side = chan[c].right;
     }
+    fastJob.stride = out.channels == 2 ? 2 : 1;
+    fastJob.numCh  = numCh;
+    fastJob.dst    = FP_OFF(fastBuf);
+    fastJob.bias   = FP_OFF(voltabB) - FP_OFF(voltab);
+    fastJob.ringStart = FP_OFF(fastBuf);
+    fastJob.ringEnd   = 0xFFFF;
     speed = 6; bpm = 125;
     order = 0; row = 0; rowTick = 0; patDelay = 0;
     breakRow = jumpOrder = loopJumpRow = -1;
@@ -629,6 +736,7 @@ const char *ModSource::begin(const OutFormat &fmt)
     memset(visited, 0, sizeof(visited));
     visited[0] = 1;
     tickLeft = 0; tickRem = 0; tickBpm = 0;
+    avgOver = (CHUNK_UNITS + TICK_UNITS) << 4;     // until calls are seen
     return 0;
 }
 
@@ -991,68 +1099,11 @@ void ModSource::mixChannel(ModChannel &ch, u8 __far *dst, u16 stride, u16 n)
     }
 }
 
-// ---- fast mixer helpers
-
-// Frames (at most n) until the channel reaches the end of its sample/loop.
-static u16 framesToEnd(const ModChannel &ch, u16 n)
+// Copy mixed bytes from fastBuf + 'from' to the output (a word at a time).
+static void copyOut(u8 __far *dst, u16 from, u16 bytes)
 {
-    u32 remain = ch.end - ch.pos;
-    if ((u16)(remain >> 16)) return n;                  // far from the end
-    u16 stepI = (u16)(ch.step >> 16);
-    if ((u16)remain > (stepI + 1) * n) return n;
-    u32 need = (((u32)(u16)remain << 16) - ch.frac + ch.step - 1) / ch.step;
-    return need < n ? (u16)need : n;
-}
-
-// After mixing: wrap into the loop, or stop at the end of the sample.
-static void wrapChannel(ModChannel &ch)
-{
-    if (ch.pos < ch.end) return;
-    if (ch.loopLen) {
-        u32 over = ch.pos - ch.end;
-        if (over >= ch.loopLen) over %= ch.loopLen;
-        ch.pos = ch.loopStart + over;
-    } else {
-        ch.smp = 0;
-    }
-}
-
-static void loadVoice(MixVoice &v, const ModChannel &ch, bool biased)
-{
-    // segment of the position, with 16-bit arithmetic only
-    v.seg   = ch.base + ((u16)(ch.pos >> 16) << 12) + ((u16)ch.pos >> 4);
-    v.off   = (u16)ch.pos & 15;
-    v.frac  = ch.frac;
-    v.stepF = (u16)ch.step;
-    v.stepI = (u16)(ch.step >> 16);
-    v.row   = FP_OFF(biased ? voltabB : voltab) + ((u16)ch.mixVol << 8);
-}
-
-static void saveVoice(const MixVoice &v, ModChannel &ch)
-{
-    ch.pos  += (u16)(v.off - ((u16)ch.pos & 15));
-    ch.frac  = v.frac;
-}
-
-static void setJob(u16 pos, u16 stride, u16 n, bool store)
-{
-    mixJob.stride = stride;
-    mixJob.store  = store;
-    mixJob.count  = n;
-    mixJob.dst    = FP_OFF(fastBuf) + pos;
-}
-
-static void fastSilence(u16 pos, u16 stride, u16 n)
-{
-    u8 __far *p = fastBuf + pos;
-    if (stride == 1) { _fmemset(p, 0x80, n); return; }
-    while (n--) { *p = 0x80; p += 2; }
-}
-
-// Copy the mixed bytes from fastBuf to the output (a word at a time).
-static void copyOut(u8 __far *dst, u16 bytes)
-{
-    u16 src = FP_OFF(fastBuf);
+    u16 src = FP_OFF(fastBuf) + from;
+    u16 sseg = mixSeg;
     _asm {
         push ds
         push si
@@ -1060,8 +1111,7 @@ static void copyOut(u8 __far *dst, u16 bytes)
         les  di, dst
         mov  si, src
         mov  cx, bytes
-        push ss
-        pop  ds
+        mov  ds, sseg
         shr  cx, 1
         rep  movsw
         adc  cx, cx
@@ -1072,73 +1122,9 @@ static void copyOut(u8 __far *dst, u16 bytes)
     }
 }
 
-// One channel into fastBuf at byte 'pos' (store: the biased table makes the
-// result unsigned; silence after the sample ends).
-static void fastOne(ModChannel &ch, u16 pos, u16 stride, u16 n, bool store)
-{
-    while (n && ch.smp) {
-        u16 k = framesToEnd(ch, n);
-        setJob(pos, stride, k, store);
-        loadVoice(mixJob.a, ch, store);
-        mixOne();
-        saveVoice(mixJob.a, ch);
-        pos += k * stride;
-        n   -= k;
-        wrapChannel(ch);
-    }
-    if (n && store) fastSilence(pos, stride, n);
-}
-
-// Two channels in one pass. When one of them ends, the other one finishes
-// the chunk alone.
-static void fastPair(ModChannel &a, ModChannel &b, u16 pos, u16 stride, u16 n, bool store)
-{
-    while (n) {
-        if (!a.smp || !b.smp) {
-            fastOne(a.smp ? a : b, pos, stride, n, store);
-            return;
-        }
-        u16 k = framesToEnd(b, framesToEnd(a, n));
-        setJob(pos, stride, k, store);
-        loadVoice(mixJob.a, a, false);
-        loadVoice(mixJob.b, b, store);
-        mixPair();
-        saveVoice(mixJob.a, a);
-        saveVoice(mixJob.b, b);
-        pos += k * stride;
-        n   -= k;
-        wrapChannel(a);
-        wrapChannel(b);
-    }
-}
-
 void ModSource::mixChunk(u8 __far *dst, u16 n)
 {
     bool stereo = out.channels == 2;
-
-    if (optFast) {
-        // Per output side: the channels in pairs, the first pass stores.
-        u16 stride = stereo ? 2 : 1;
-        for (u8 side = 0; side < stride; side++) {
-            ModChannel *list[MOD_MAX_CH];
-            int cnt = 0;
-            for (int c = 0; c < numCh; c++) {
-                ModChannel &ch = chan[c];
-                if (!ch.smp || (stereo && ch.right != side)) continue;
-                if (ch.mixVol) list[cnt++] = &ch;
-                else mixChannel(ch, dst, 1, n);         // silent: advance only
-            }
-            bool store = true;
-            int i = 0;
-            mixJob.side = side;
-            for (; i + 1 < cnt; i += 2, store = false)
-                fastPair(*list[i], *list[i + 1], side, stride, n, store);
-            if (i < cnt) { fastOne(*list[i], side, stride, n, store); store = false; }
-            if (store) fastSilence(side, stride, n);
-        }
-        copyOut(dst, n * stride);
-        return;
-    }
 
     memset(mixBuf, 0, n * 2);
     if (stereo) memset(mixBuf + MIXMAX, 0, n * 2);
@@ -1176,11 +1162,30 @@ void ModSource::applyChanges()
             ch.pos  = ch.trigPos;
             ch.frac = 0;
             ch.trig = 0;
-            if (s) {
-                ch.base      = s->seg;
-                ch.end       = s->loopEnd ? s->loopEnd : s->length;
-                ch.loopStart = s->loopStart;
-                ch.loopLen   = s->loopEnd ? s->loopEnd - s->loopStart : 0;
+            if (optFast) {
+                FastVoice &v = fastVoice[c];
+                v.active = s != 0;
+                if (s) {
+                    u32 end = s->loopEnd ? s->loopEnd : s->length;
+                    u32 len = s->loopEnd ? s->loopEnd - s->loopStart : 0;
+                    farPos(s->seg, ch.pos, v.seg, v.off);
+                    farPos(s->seg, end, v.endSeg, v.endOff);
+                    farPos(s->seg, s->loopStart, v.loopSeg, v.loopOff);
+                    v.loopLenLo = (u16)len;
+                    v.loopLenHi = (u16)(len >> 16);
+                    v.frac = 0;
+                }
+                v.need = 0;
+            }
+        }
+        if (optFast) {
+            FastVoice &v = fastVoice[c];
+            v.vol   = ch.newVol;
+            v.row   = FP_OFF(voltab) + ((u16)ch.newVol << 8);
+            if (ch.newStep != ch.step) {
+                v.stepF = (u16)ch.newStep;
+                v.stepI = (u16)(ch.newStep >> 16);
+                v.need  = 0;            // frames to the end change
             }
         }
         ch.mixVol = ch.newVol;
@@ -1188,42 +1193,126 @@ void ModSource::applyChanges()
     }
 }
 
+// Work leveling (see the unit costs at the top).
+void ModSource::limitWork(u16 minFrames, u16 frames)
+{
+    lvOn   = frames != NO_LIMIT;
+    lvMin  = minFrames;
+    u16 over = avgOver >> 4;
+    lvLeft = frames < NO_LIMIT - over ? frames + over : NO_LIMIT;
+    lvOver = 0;
+    lvStop = false;
+}
+
+void ModSource::charge(u16 units)
+{
+    lvLeft = lvLeft > units ? lvLeft - units : 0;
+}
+
+u8 __far *ModSource::ringArea(u16 &size)
+{
+    size = optFast ? AREA : 0;
+    return optFast ? (u8 __far *)area : 0;
+}
+
 u16 ModSource::fill(u8 __far *dst, u16 bytes)
 {
+    return fillRing(dst, 0, 0, bytes);
+}
+
+// n frames to ring offset 'pos'. The fast mixer mixes into fastBuf, so the
+// wrap at the end of the ring costs only a second copy.
+void ModSource::mixAt(u16 pos, u16 n)
+{
     u16 frameBytes = out.channels * (out.bits / 8);
+    u16 bytes = n * frameBytes;
+    u16 first = (u32)pos + bytes > ringSize ? (u16)(ringSize - pos) : bytes;
+    if (optFast) {
+        fastJob.count = n;
+        if (ringDirect) {                       // straight into the ring
+            fastJob.dst = FP_OFF(ringBuf) + pos;
+            mixFast();
+            return;
+        }
+        fastJob.dst = FP_OFF(fastBuf);
+        mixFast();
+        copyOut(ringBuf + pos, 0, first);
+        if (first < bytes) copyOut(ringBuf, first, bytes - first);
+        return;
+    }
+    u16 k = first / frameBytes;
+    mixChunk(ringBuf + pos, k);
+    if (k < n) mixChunk(ringBuf, n - k);
+}
+
+u16 ModSource::fillRing(u8 __far *ring, u16 size, u16 pos, u16 bytes)
+{
+    u16 frameBytes = out.channels * (out.bits / 8);
+    ringBuf  = ring;
+    ringSize = size ? size : 0x10000UL;
+    // the ring is our own area: the fast mixer writes into it directly
+    ringDirect = optFast && size && FP_SEG(ring) == FP_SEG((u8 __far *)area) &&
+                 FP_OFF(ring) >= FP_OFF(area) && FP_OFF(ring) - FP_OFF(area) + size <= AREA;
+    if (optFast) {
+        fastJob.ringStart = ringDirect ? FP_OFF(ring) : FP_OFF(fastBuf);
+        fastJob.ringEnd   = ringDirect ? FP_OFF(ring) + size : 0xFFFF;
+    }
     u16 frames = bytes / frameBytes;
     u16 done = 0;       // frames mixed
     u16 pend = 0;       // frames after those, not mixed yet
 
     // Frames are collected over several ticks as long as no channel changes;
     // then they are mixed in one go (the per-chunk setup is slow on an 8086).
+    lvStop = false;
+    if (lvOn) chargeOver(CHUNK_UNITS);              // the call's own chunk
     while (done + pend < frames) {
+        u16 have = done + pend;
         if (tickLeft == 0) {
             if (ended) break;
+            if (lvOn) {
+                u16 cost = rowTick == 0 ? ROW_UNITS : TICK_UNITS;
+                if (have >= lvMin && lvLeft < cost + CHUNK_UNITS) { lvStop = true; break; }
+                chargeOver(cost);
+            }
             doTick();
             if (mixChanged()) {
                 if (pend) {     // mix the collected frames with the old state
-                    mixChunk(dst + done * frameBytes, pend);
+                    if (lvOn) chargeOver(CHUNK_UNITS);
+                    mixAt(pos, pend);
                     done += pend;
+                    pos  += pend * frameBytes;
+                    if (pos >= ringSize) pos -= (u16)ringSize;
                     pend  = 0;
                 }
                 applyChanges();
             }
             continue;
         }
-        u16 n = frames - done - pend;
+        u16 n = frames - have;
         if (n > tickLeft)        n = tickLeft;
         if (n > MIXMAX - pend)   n = MIXMAX - pend;
+        if (lvOn) {
+            u16 allow = lvLeft;
+            if (have < lvMin && lvMin - have > allow) allow = lvMin - have;
+            if (allow == 0) { lvStop = true; break; }
+            if (n > allow) n = allow;
+            charge(n);
+        }
         pend     += n;
         tickLeft -= n;
         if (pend == MIXMAX) {
-            mixChunk(dst + done * frameBytes, pend);
+            mixAt(pos, pend);
             done += pend;
+            pos  += pend * frameBytes;
+            if (pos >= ringSize) pos -= (u16)ringSize;
             pend  = 0;
         }
     }
-    if (pend) mixChunk(dst + done * frameBytes, pend);
-    return (done + pend) * frameBytes;
+    if (pend) mixAt(pos, pend);
+    done += pend;
+    lvMin = lvMin > done ? lvMin - done : 0;
+    if (lvOn) avgOver = avgOver - (avgOver >> 4) + lvOver;
+    return done * frameBytes;
 }
 
 void ModSource::status(char *buf)

@@ -34,13 +34,6 @@ struct ModChannel {
     u8   newVol;
     u16  stepPeriod;      // period 'newStep' was computed for (0 = none)
 
-    // ---- copies of the sample data for the fast mixer, set when a note
-    // starts (avoids far pointer and 32-bit work per mixing call)
-    u16  base;            // sample segment
-    u32  end;             // loop end, or sample length if not looping
-    u32  loopStart;
-    u32  loopLen;         // 0 = no loop
-
     // ---- replay state
     u8   instr;           // last instrument number (1-based), 0 = none
     u16  period;          // current base period
@@ -65,13 +58,18 @@ public:
 
     // fast: 8-bit mixer for 8086/286, else 16-bit mixing with clipping
     void setOptions(u32 rate, bool mono, bool loop, bool fast);
-    const char *open(const char *name);
+    const char *open(const char *name);   // closes the previous module first
+    void close();                         // free the module's memory
     void printInfo(const char *name) const;
 
     OutFormat   wanted() const;
     u32         pickRate(u32 maxRate);
     const char *begin(const OutFormat &fmt);
     u16         fill(u8 __far *dst, u16 bytes);
+    u16         fillRing(u8 __far *ring, u16 size, u16 pos, u16 bytes);
+    u8 __far   *ringArea(u16 &size);
+    void        limitWork(u16 minFrames, u16 units);
+    bool        stoppedEarly() const { return lvStop; }
     void        status(char *buf);
 
 private:
@@ -114,6 +112,16 @@ private:
     u16  tickBase;            // whole frames per tick
     u16  tickFrac;            // remainder per tick, out of 2 * bpm
 
+    // work leveling (see AudioSource::limitWork)
+    bool lvOn;
+    bool lvStop;              // the last fill() stopped at the work limit
+    u16  lvMin;               // frames that must still be written
+    u16  lvLeft;              // units left
+    u16  lvOver;              // units spent on other work than frames
+    u16  avgOver;             // lvOver of the recent calls, average * 16
+    void charge(u16 units);
+    void chargeOver(u16 units) { charge(units); lvOver += units; }
+
     void trigger(ModChannel &ch, u32 offset);
     void playRow();
     void tickEffects(ModChannel &ch, u8 tick);
@@ -125,6 +133,10 @@ private:
     void applyChanges();
     void mixChannel(ModChannel &ch, u8 __far *dst, u16 stride, u16 n);
     void mixChunk(u8 __far *dst, u16 n);
+    void mixAt(u16 pos, u16 n);
+    u8 __far *ringBuf;        // output of fill(): a ring, or a plain buffer
+    u32  ringSize;            //   (then larger than any write)
+    bool ringDirect;          // the ring is our area: no copying
 };
 
 #endif

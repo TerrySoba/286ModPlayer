@@ -29,41 +29,6 @@ static void usage()
            "Card settings come from BLASTER, e.g. SET BLASTER=A220 I5 D1 H5\n");
 }
 
-// 0 = 8086/8088 (or V20/V30), 2 = 80286, 3 = 80386 or later.
-// Uses the FLAGS bits 12-15: always set on an 8086, always clear in real
-// mode on a 286, changeable on a 386.
-static int cpuType()
-{
-    int r;
-    _asm {
-        pushf                   ; keep the original flags
-        pushf
-        pop  ax
-        and  ax, 0FFFh          ; try to clear bits 12-15
-        push ax
-        popf
-        pushf
-        pop  ax
-        mov  bx, 0
-        and  ax, 0F000h
-        cmp  ax, 0F000h
-        je   done               ; still set: 8086
-        or   ax, 0F000h         ; try to set bits 12-15
-        push ax
-        popf
-        pushf
-        pop  ax
-        mov  bx, 2
-        test ax, 0F000h
-        jz   done               ; still clear: 286
-        mov  bx, 3
-    done:
-        popf
-        mov  r, bx
-    }
-    return r;
-}
-
 static bool isWav(const char *name)
 {
     FILE *f = fopen(name, "rb");
@@ -145,9 +110,10 @@ int main(int argc, char **argv)
     int rc = 0;
     {
         Player player(sb, *src);
-        err = player.setup();
+        err = player.setup(1000);           // as large as possible (32 KB)
         if (!err) {
             const OutFormat &f = player.format();
+            if (player.formatNote()) printf("Note: %s.\n", player.formatNote());
             printf("Output: %lu Hz, %u bit, %s\n", f.rate, f.bits,
                    f.channels == 2 ? "stereo" : "mono");
             err = player.play();
